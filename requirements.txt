@@ -1,0 +1,2 @@
+# Cross-platform access to the operating system's standard HID stack.
+hidapi==0.15.0

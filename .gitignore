@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv-posix/
+imu_samples_*.csv
+imu_samples_*.jsonl

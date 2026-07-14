@@ -1,0 +1,1047 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IMU 姿勢モニター</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #f7f8fa;
+      --foreground: #172033;
+      --surface: #ffffff;
+      --surface-soft: #eef1f5;
+      --muted: #5e697c;
+      --border: #ccd3dd;
+      --grid: #d9dee6;
+      --series-1: #1769e0;
+      --series-2: #008a65;
+      --series-3: #c15000;
+      --danger: #b42318;
+      --warning: #8a6100;
+      --model-fill: rgb(23 105 224 / 14%);
+      --focus: #1769e0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #10141c;
+        --foreground: #edf1f7;
+        --surface: #171d28;
+        --surface-soft: #202836;
+        --muted: #aab4c4;
+        --border: #394455;
+        --grid: #303a49;
+        --series-1: #78a9ff;
+        --series-2: #55d6aa;
+        --series-3: #ffad70;
+        --danger: #ff8a80;
+        --warning: #f3cc62;
+        --model-fill: rgb(120 169 255 / 16%);
+        --focus: #78a9ff;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-size: 16px;
+    }
+
+    main {
+      width: 100%;
+      padding: clamp(16px, 3vw, 32px);
+    }
+
+    header,
+    .metrics,
+    .orientation-layout,
+    .chart-section {
+      width: min(100%, 1180px);
+      margin-inline: auto;
+    }
+
+    header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h1, h2, p { margin: 0; }
+    h1 { font-size: clamp(1.25rem, 3vw, 1.75rem); font-weight: 500; }
+    h2 { font-size: 1rem; font-weight: 500; }
+
+    .connection {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+    }
+
+    .connection-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--warning);
+    }
+
+    .connection[data-state="live"] .connection-dot { background: var(--series-2); }
+    .connection[data-state="error"] .connection-dot { background: var(--danger); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      margin-top: 16px;
+      background: var(--border);
+      border: 1px solid var(--border);
+    }
+
+    .metric {
+      min-width: 0;
+      padding: 12px;
+      background: var(--surface);
+    }
+
+    .metric dt {
+      color: var(--muted);
+      font-size: .78rem;
+      margin-bottom: 4px;
+    }
+
+    .metric dd {
+      margin: 0;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-message {
+      margin: 10px 0 0;
+      color: var(--muted);
+      min-height: 1.5em;
+    }
+
+    .orientation-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(250px, .75fr);
+      gap: clamp(16px, 3vw, 32px);
+      margin-top: 28px;
+      align-items: start;
+    }
+
+    .section-heading {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: baseline;
+      margin-bottom: 8px;
+    }
+
+    .section-note { color: var(--muted); font-size: .78rem; }
+
+    .pose-controls {
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+    }
+
+    .pose-heading-copy {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pose-reference-state {
+      color: var(--muted);
+      font-size: .78rem;
+      white-space: nowrap;
+    }
+
+    .pose-reference-button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      min-height: 44px;
+      padding: 7px 11px;
+      background: var(--surface-soft);
+      color: var(--foreground);
+      font: inherit;
+      font-size: .875rem;
+      cursor: pointer;
+    }
+
+    .pose-reference-button:hover:not(:disabled) {
+      border-color: var(--focus);
+    }
+
+    .pose-reference-button:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .pose-reference-button:disabled {
+      cursor: not-allowed;
+      opacity: .55;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    #orientation-canvas { aspect-ratio: 16 / 10; }
+    .chart-canvas { height: clamp(190px, 27vw, 270px); }
+
+    .readings {
+      display: grid;
+      gap: 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .reading {
+      display: grid;
+      grid-template-columns: minmax(92px, .8fr) minmax(0, 1.2fr);
+      gap: 12px;
+      padding: 11px 0;
+      border-bottom: 1px solid var(--border);
+      align-items: baseline;
+    }
+
+    .reading dt { color: var(--muted); }
+    .reading dd {
+      margin: 0;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+
+    .axis-value {
+      display: inline-flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .swatch {
+      display: inline-block;
+      width: 18px;
+      height: 3px;
+      border-radius: 2px;
+      flex: none;
+    }
+
+    .s1 { background: var(--series-1); }
+    .s2 { background: var(--series-2); }
+    .s3 { background: var(--series-3); }
+
+    .chart-section {
+      margin-top: 28px;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      color: var(--muted);
+      font-size: .78rem;
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (max-width: 760px) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .orientation-layout { grid-template-columns: 1fr; }
+      .reading { grid-template-columns: minmax(90px, .65fr) minmax(0, 1.35fr); }
+      .chart-canvas { height: 210px; }
+    }
+
+    @media (max-width: 380px) {
+      main { padding-inline: 12px; }
+      .metric { padding: 10px 8px; }
+      .legend { gap: 8px; }
+      .pose-controls { justify-content: flex-start; }
+      .pose-reference-button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>IMU 姿勢モニター</h1>
+      <p id="connection" class="connection" data-state="waiting" aria-live="polite">
+        <span class="connection-dot" aria-hidden="true"></span>
+        <span id="connection-text">接続中</span>
+      </p>
+    </header>
+
+    <dl class="metrics" aria-label="受信状態">
+      <div class="metric"><dt>状態</dt><dd id="status-value">データ待ち</dd></div>
+      <div class="metric"><dt>受信レート</dt><dd id="rate-value">-- Hz</dd></div>
+      <div class="metric"><dt>最終受信</dt><dd id="age-value">--</dd></div>
+      <div class="metric"><dt>受信間隔</dt><dd id="gap-value">-- ms</dd></div>
+    </dl>
+    <p id="status-message" class="status-message" aria-live="polite">HIDデータを待っています</p>
+
+    <section class="orientation-layout" aria-labelledby="orientation-title">
+      <div>
+        <div class="section-heading">
+          <div class="pose-heading-copy">
+            <h2 id="orientation-title">3D姿勢</h2>
+            <p class="section-note">位置移動は表示しません</p>
+          </div>
+          <div class="pose-controls">
+            <span id="pose-reference-state" class="pose-reference-state" role="status" aria-live="polite">表示基準: 接続時</span>
+            <button id="set-pose-reference" class="pose-reference-button" type="button" disabled>
+              現在の姿勢を初期姿勢に設定
+            </button>
+          </div>
+        </div>
+        <canvas id="orientation-canvas" role="img" aria-label="姿勢データ待ち">
+          3D姿勢の可視化にはCanvas対応ブラウザが必要です。
+        </canvas>
+      </div>
+
+      <dl class="readings" aria-label="姿勢とセンサー値">
+        <div class="reading"><dt><span class="axis-value"><span class="swatch s1"></span>Yaw</span></dt><dd id="yaw-value">--°</dd></div>
+        <div class="reading"><dt><span class="axis-value"><span class="swatch s2"></span>Pitch</span></dt><dd id="pitch-value">--°</dd></div>
+        <div class="reading"><dt><span class="axis-value"><span class="swatch s3"></span>Roll</span></dt><dd id="roll-value">--°</dd></div>
+        <div class="reading"><dt>角速度</dt><dd id="gyro-value">未受信</dd></div>
+        <div class="reading"><dt>加速度</dt><dd id="accel-value">未受信</dd></div>
+        <div class="reading"><dt>リセット</dt><dd id="reset-value">--</dd></div>
+      </dl>
+    </section>
+
+    <section class="chart-section" aria-labelledby="angles-title">
+      <div class="section-heading">
+        <h2 id="angles-title">姿勢角（直近30秒）</h2>
+        <div class="legend" aria-label="系列">
+          <span><i class="swatch s1"></i>Yaw</span>
+          <span><i class="swatch s2"></i>Pitch</span>
+          <span><i class="swatch s3"></i>Roll</span>
+        </div>
+      </div>
+      <canvas id="angles-canvas" class="chart-canvas" role="img" aria-label="姿勢角の時系列データ待ち">
+        姿勢角の時系列表示にはCanvas対応ブラウザが必要です。
+      </canvas>
+    </section>
+
+    <section class="chart-section" aria-labelledby="gaps-title">
+      <div class="section-heading">
+        <h2 id="gaps-title">受信間隔（直近30秒）</h2>
+        <p class="section-note">250 ms超は上端に表示</p>
+      </div>
+      <canvas id="gaps-canvas" class="chart-canvas" role="img" aria-label="受信間隔の時系列データ待ち">
+        受信間隔の時系列表示にはCanvas対応ブラウザが必要です。
+      </canvas>
+    </section>
+
+    <p id="live-description" class="sr-only" aria-live="polite">データ待ち</p>
+    <noscript>リアルタイム表示にはJavaScriptを有効にしてください。</noscript>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const WINDOW_SECONDS = 30;
+      const GAP_CEILING_MS = 250;
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const rootStyle = () => getComputedStyle(document.documentElement);
+      const color = (name) => rootStyle().getPropertyValue(name).trim();
+
+      const elements = {
+        connection: document.getElementById("connection"),
+        connectionText: document.getElementById("connection-text"),
+        status: document.getElementById("status-value"),
+        statusMessage: document.getElementById("status-message"),
+        rate: document.getElementById("rate-value"),
+        age: document.getElementById("age-value"),
+        gap: document.getElementById("gap-value"),
+        yaw: document.getElementById("yaw-value"),
+        pitch: document.getElementById("pitch-value"),
+        roll: document.getElementById("roll-value"),
+        gyro: document.getElementById("gyro-value"),
+        accel: document.getElementById("accel-value"),
+        reset: document.getElementById("reset-value"),
+        poseReferenceState: document.getElementById("pose-reference-state"),
+        setPoseReference: document.getElementById("set-pose-reference"),
+        orientation: document.getElementById("orientation-canvas"),
+        angles: document.getElementById("angles-canvas"),
+        gaps: document.getElementById("gaps-canvas"),
+        liveDescription: document.getElementById("live-description")
+      };
+
+      const state = {
+        transport: "connecting",
+        serverState: "waiting",
+        serverMessage: "",
+        lastSampleAt: null,
+        points: [],
+        packetsPerSecond: null,
+        lastGap: null,
+        resetCounter: null,
+        latestSourceQuaternion: null,
+        poseReferenceQuaternion: null,
+        targetQuaternion: [1, 0, 0, 0],
+        displayedQuaternion: [1, 0, 0, 0],
+        transitionFrom: [1, 0, 0, 0],
+        transitionStartedAt: 0,
+        transitionDurationMs: 55,
+        hasOrientation: false,
+        gyroReference: null,
+        gyroMaxOrientationChange: 0,
+        gyroMaxNorm: 0,
+        gyroSamples: 0,
+        lastUiUpdate: 0,
+        dirty: true
+      };
+
+      function finiteNumber(value) {
+        return typeof value === "number" && Number.isFinite(value) ? value : null;
+      }
+
+      function finiteVector(value, length) {
+        if (!Array.isArray(value) || value.length !== length) return null;
+        const result = value.map(finiteNumber);
+        return result.every((item) => item !== null) ? result : null;
+      }
+
+      function normalizeQuaternion(value) {
+        const q = finiteVector(value, 4);
+        if (!q) return null;
+        const norm = Math.hypot(...q);
+        if (norm < 1e-12) return null;
+        return q.map((item) => item / norm);
+      }
+
+      function quaternionFromRotationVector(value) {
+        const vector = finiteVector(value, 3);
+        if (!vector) return null;
+        const angle = Math.hypot(...vector);
+        if (angle < 1e-12) return [1, 0, 0, 0];
+        const scale = Math.sin(angle / 2) / angle;
+        return normalizeQuaternion([
+          Math.cos(angle / 2),
+          vector[0] * scale,
+          vector[1] * scale,
+          vector[2] * scale
+        ]);
+      }
+
+      function quaternionConjugate(q) {
+        return [q[0], -q[1], -q[2], -q[3]];
+      }
+
+      function quaternionMultiply(a, b) {
+        const [aw, ax, ay, az] = a;
+        const [bw, bx, by, bz] = b;
+        return [
+          aw * bw - ax * bx - ay * by - az * bz,
+          aw * bx + ax * bw + ay * bz - az * by,
+          aw * by - ax * bz + ay * bw + az * bx,
+          aw * bz + ax * by - ay * bx + az * bw
+        ];
+      }
+
+      function applyPoseReference(sourceQuaternion) {
+        if (!state.poseReferenceQuaternion) return sourceQuaternion.slice();
+        return normalizeQuaternion(
+          quaternionMultiply(
+            quaternionConjugate(state.poseReferenceQuaternion),
+            sourceQuaternion
+          )
+        );
+      }
+
+      function quaternionDot(a, b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+      }
+
+      function alignedQuaternion(reference, candidate) {
+        return quaternionDot(reference, candidate) < 0
+          ? candidate.map((item) => -item)
+          : candidate.slice();
+      }
+
+      function slerp(a, b, amount) {
+        const target = alignedQuaternion(a, b);
+        let dot = Math.min(1, Math.max(-1, quaternionDot(a, target)));
+        if (dot > 0.9995) {
+          return normalizeQuaternion(a.map((item, index) => item + amount * (target[index] - item))) || target;
+        }
+        const theta = Math.acos(dot);
+        const sinTheta = Math.sin(theta);
+        const left = Math.sin((1 - amount) * theta) / sinTheta;
+        const right = Math.sin(amount * theta) / sinTheta;
+        return a.map((item, index) => left * item + right * target[index]);
+      }
+
+      function quaternionDistance(a, b) {
+        const dot = Math.min(1, Math.abs(quaternionDot(a, b)));
+        return 2 * Math.acos(dot);
+      }
+
+      function rotateVector(q, vector) {
+        const [w, x, y, z] = q;
+        const [vx, vy, vz] = vector;
+        const tx = 2 * (y * vz - z * vy);
+        const ty = 2 * (z * vx - x * vz);
+        const tz = 2 * (x * vy - y * vx);
+        return [
+          vx + w * tx + (y * tz - z * ty),
+          vy + w * ty + (z * tx - x * tz),
+          vz + w * tz + (x * ty - y * tx)
+        ];
+      }
+
+      function yprFromQuaternion(q) {
+        const [w, x, y, z] = q;
+        const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+        const sinPitch = Math.max(-1, Math.min(1, 2 * (w * y - z * x)));
+        const pitch = Math.asin(sinPitch);
+        const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
+        const degrees = 180 / Math.PI;
+        return [yaw * degrees, pitch * degrees, roll * degrees];
+      }
+
+      function orientationAt(now) {
+        if (!state.hasOrientation || reducedMotion.matches) return state.targetQuaternion;
+        const amount = Math.min(1, Math.max(0, (now - state.transitionStartedAt) / state.transitionDurationMs));
+        state.displayedQuaternion = slerp(state.transitionFrom, state.targetQuaternion, amount);
+        return state.displayedQuaternion;
+      }
+
+      function setOrientationTarget(quaternion, now, discontinuity) {
+        const aligned = alignedQuaternion(state.targetQuaternion, quaternion);
+        if (!state.hasOrientation || discontinuity || reducedMotion.matches) {
+          state.displayedQuaternion = aligned.slice();
+          state.transitionFrom = aligned.slice();
+          state.targetQuaternion = aligned.slice();
+          state.transitionStartedAt = now;
+          state.hasOrientation = true;
+          return;
+        }
+        state.transitionFrom = orientationAt(now).slice();
+        state.targetQuaternion = aligned;
+        state.transitionStartedAt = now;
+      }
+
+      function resetGyroscopeObservation() {
+        state.gyroReference = null;
+        state.gyroMaxOrientationChange = 0;
+        state.gyroMaxNorm = 0;
+        state.gyroSamples = 0;
+      }
+
+      function clearPoseReference(waitForNextSample = false) {
+        state.poseReferenceQuaternion = null;
+        state.points.length = 0;
+        resetGyroscopeObservation();
+        if (waitForNextSample) state.latestSourceQuaternion = null;
+        elements.setPoseReference.disabled = state.latestSourceQuaternion === null;
+        elements.poseReferenceState.textContent = "表示基準: 接続時";
+      }
+
+      function setCurrentPoseAsReference() {
+        if (!state.latestSourceQuaternion) return;
+        state.poseReferenceQuaternion = state.latestSourceQuaternion.slice();
+        state.points.length = 0;
+        resetGyroscopeObservation();
+
+        const identity = [1, 0, 0, 0];
+        setOrientationTarget(identity, performance.now(), true);
+        elements.yaw.textContent = formatAngle(0);
+        elements.pitch.textContent = formatAngle(0);
+        elements.roll.textContent = formatAngle(0);
+        elements.poseReferenceState.textContent = "表示基準: 手動設定済み";
+        elements.orientation.setAttribute(
+          "aria-label",
+          "現在の姿勢を表示基準に設定。yaw 0.0度、pitch 0.0度、roll 0.0度"
+        );
+        elements.liveDescription.textContent = "現在の姿勢を表示基準に設定しました。";
+        state.dirty = true;
+      }
+
+      function formatAngle(value) {
+        return value === null ? "--°" : `${value >= 0 ? "+" : ""}${value.toFixed(1)}°`;
+      }
+
+      function formatVector(vector, units) {
+        return vector ? `${vector.map((item) => item.toFixed(3)).join(", ")} ${units}` : "利用不可";
+      }
+
+      function updateGyroscope(gyro, quaternion, resetChanged) {
+        if (resetChanged || !state.gyroReference) {
+          state.gyroReference = quaternion ? quaternion.slice() : null;
+          state.gyroMaxOrientationChange = 0;
+          state.gyroMaxNorm = 0;
+          state.gyroSamples = 0;
+        }
+        if (!gyro) {
+          elements.gyro.textContent = "利用不可";
+          return;
+        }
+        state.gyroSamples += 1;
+        state.gyroMaxNorm = Math.max(state.gyroMaxNorm, Math.hypot(...gyro));
+        if (quaternion && state.gyroReference) {
+          state.gyroMaxOrientationChange = Math.max(
+            state.gyroMaxOrientationChange,
+            quaternionDistance(state.gyroReference, quaternion)
+          );
+        }
+        if (
+          state.gyroSamples >= 50 &&
+          state.gyroMaxOrientationChange >= 0.2 &&
+          state.gyroMaxNorm <= 1e-9
+        ) {
+          elements.gyro.textContent = "利用不可（ゼロ埋め）";
+        } else if (state.gyroMaxNorm <= 1e-9) {
+          elements.gyro.textContent = "検証中（全軸 0）";
+        } else {
+          elements.gyro.textContent = formatVector(gyro, "rad/s");
+        }
+      }
+
+      function handleSample(event) {
+        let envelope;
+        try {
+          envelope = JSON.parse(event.data);
+        } catch (_error) {
+          state.serverState = "invalid";
+          return;
+        }
+        const telemetry = envelope && typeof envelope.telemetry === "object" ? envelope.telemetry : envelope;
+        const capture = envelope && typeof envelope.capture === "object" ? envelope.capture : envelope;
+        if (!telemetry || typeof telemetry !== "object") return;
+
+        const now = performance.now();
+        const sourceQuaternion = normalizeQuaternion(telemetry.quaternion)
+          || quaternionFromRotationVector(telemetry.rotationVector);
+        const providedYpr = finiteVector(telemetry.yprDegrees, 3);
+        const gap = finiteNumber(capture.interarrivalMs ?? capture.interarrival_ms);
+        const pps = finiteNumber(telemetry.packetsPerSecond ?? telemetry.packets_per_second);
+        const resetCounter = Number.isInteger(telemetry.resetCounter)
+          ? telemetry.resetCounter
+          : (Number.isInteger(telemetry.reset_counter) ? telemetry.reset_counter : null);
+        const resetChanged = state.resetCounter !== null
+          && resetCounter !== null
+          && state.resetCounter !== resetCounter;
+        if (resetChanged) clearPoseReference(false);
+        if (sourceQuaternion) {
+          state.latestSourceQuaternion = sourceQuaternion.slice();
+          elements.setPoseReference.disabled = false;
+        }
+        const quaternion = sourceQuaternion ? applyPoseReference(sourceQuaternion) : null;
+        const ypr = quaternion ? yprFromQuaternion(quaternion) : providedYpr;
+        const expectedGap = pps && pps > 0 ? 1000 / pps : 40;
+        const discontinuity = resetChanged || (gap !== null && gap > Math.max(250, expectedGap * 5));
+
+        if (quaternion) setOrientationTarget(quaternion, now, discontinuity);
+        state.lastSampleAt = now;
+        state.transport = "open";
+        state.serverState = "live";
+        state.packetsPerSecond = pps;
+        state.lastGap = gap;
+        if (resetCounter !== null) state.resetCounter = resetCounter;
+
+        if (ypr) {
+          elements.yaw.textContent = formatAngle(ypr[0]);
+          elements.pitch.textContent = formatAngle(ypr[1]);
+          elements.roll.textContent = formatAngle(ypr[2]);
+          const point = {
+            t: now / 1000,
+            yaw: ypr[0],
+            pitch: ypr[1],
+            roll: ypr[2],
+            gap,
+            reset: resetChanged
+          };
+          state.points.push(point);
+          const cutoff = point.t - WINDOW_SECONDS - 1;
+          while (state.points.length && state.points[0].t < cutoff) state.points.shift();
+        }
+
+        const gyro = finiteVector(telemetry.gyroscope, 3);
+        const acceleration = finiteVector(telemetry.accelerometer, 3);
+        updateGyroscope(gyro, quaternion, resetChanged);
+        elements.accel.textContent = acceleration
+          ? formatVector(acceleration, "m/s²")
+          : "利用不可";
+        elements.reset.textContent = resetCounter === null ? "不明" : String(resetCounter);
+        elements.orientation.setAttribute(
+          "aria-label",
+          ypr ? `現在の姿勢: yaw ${ypr[0].toFixed(1)}度、pitch ${ypr[1].toFixed(1)}度、roll ${ypr[2].toFixed(1)}度` : "現在の3D姿勢"
+        );
+        elements.liveDescription.textContent = ypr
+          ? `姿勢を受信。Yaw ${ypr[0].toFixed(1)}度、Pitch ${ypr[1].toFixed(1)}度、Roll ${ypr[2].toFixed(1)}度。`
+          : "姿勢データを受信。";
+        state.dirty = true;
+      }
+
+      function updateStatus(now) {
+        let stateLabel = "データ待ち";
+        let connectionLabel = "接続中";
+        let connectionState = "waiting";
+        let age = null;
+
+        if (state.lastSampleAt !== null) age = Math.max(0, now - state.lastSampleAt);
+        if (state.transport === "error") {
+          stateLabel = "再接続中";
+          connectionLabel = "サーバー再接続中";
+          connectionState = "error";
+        } else if (state.serverState === "invalid") {
+          stateLabel = "データ形式エラー";
+          connectionLabel = "受信エラー";
+          connectionState = "error";
+        } else if (age !== null && age <= 1000) {
+          stateLabel = "受信中";
+          connectionLabel = "ローカル接続済み";
+          connectionState = "live";
+        } else if (age !== null) {
+          stateLabel = "データ停止";
+          connectionLabel = "ローカル接続済み・データ待ち";
+          connectionState = "waiting";
+        } else if (state.serverState === "searching") {
+          stateLabel = "HID検索中";
+          connectionLabel = "ローカル接続済み・イヤホン待ち";
+        } else if (state.serverState === "connected") {
+          stateLabel = "データ待ち";
+          connectionLabel = "イヤホン接続済み";
+        } else if (state.serverState === "complete") {
+          stateLabel = "再生完了";
+          connectionLabel = "ローカル接続済み";
+        } else if (state.transport === "open") {
+          connectionLabel = "ローカル接続済み・データ待ち";
+        }
+
+        elements.connection.dataset.state = connectionState;
+        elements.connectionText.textContent = connectionLabel;
+        elements.status.textContent = stateLabel;
+        elements.rate.textContent = state.packetsPerSecond === null
+          ? "-- Hz"
+          : `${state.packetsPerSecond.toFixed(1)} Hz`;
+        elements.age.textContent = age === null
+          ? "--"
+          : (age < 1000 ? `${Math.round(age)} ms前` : `${(age / 1000).toFixed(1)} 秒前`);
+        elements.gap.textContent = state.lastGap === null
+          ? "-- ms"
+          : `${state.lastGap.toFixed(1)} ms`;
+      }
+
+      function fitCanvas(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const ratio = Math.min(2, window.devicePixelRatio || 1);
+        const pixelWidth = Math.max(1, Math.round(rect.width * ratio));
+        const pixelHeight = Math.max(1, Math.round(rect.height * ratio));
+        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+          canvas.width = pixelWidth;
+          canvas.height = pixelHeight;
+        }
+        const context = canvas.getContext("2d");
+        context.setTransform(ratio, 0, 0, ratio, 0, 0);
+        return { context, width: rect.width, height: rect.height };
+      }
+
+      function cameraVector(vector) {
+        const yaw = -0.55;
+        const pitch = 0.34;
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const x1 = cy * vector[0] + sy * vector[2];
+        const z1 = -sy * vector[0] + cy * vector[2];
+        return [x1, cp * vector[1] - sp * z1, sp * vector[1] + cp * z1];
+      }
+
+      function drawOrientation(now) {
+        const { context: ctx, width, height } = fitCanvas(elements.orientation);
+        ctx.clearRect(0, 0, width, height);
+        const q = orientationAt(now);
+        const centerX = width / 2;
+        const centerY = height / 2;
+        const baseScale = Math.min(width, height) * 0.31;
+
+        const project = (vector) => {
+          const viewed = cameraVector(vector);
+          const perspective = 4.5 / (4.5 - viewed[2]);
+          return [
+            centerX + viewed[0] * baseScale * perspective,
+            centerY - viewed[1] * baseScale * perspective,
+            viewed[2]
+          ];
+        };
+        const transformed = (vector) => project(rotateVector(q, vector));
+
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = color("--grid");
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(width * .08, centerY);
+        ctx.lineTo(width * .92, centerY);
+        ctx.moveTo(centerX, height * .08);
+        ctx.lineTo(centerX, height * .92);
+        ctx.stroke();
+
+        if (!state.hasOrientation) {
+          ctx.fillStyle = color("--muted");
+          ctx.font = "14px ui-sans-serif, system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("姿勢データ待ち", centerX, centerY);
+          return;
+        }
+
+        const vertices = [
+          [-.9, -.65, -.55], [.9, -.65, -.55], [.9, .65, -.55], [-.9, .65, -.55],
+          [-.9, -.65, .55], [.9, -.65, .55], [.9, .65, .55], [-.9, .65, .55]
+        ].map(transformed);
+        const edges = [
+          [0,1],[1,2],[2,3],[3,0], [4,5],[5,6],[6,7],[7,4], [0,4],[1,5],[2,6],[3,7]
+        ];
+
+        ctx.fillStyle = color("--model-fill");
+        ctx.beginPath();
+        [4,5,6,7].forEach((index, position) => {
+          const point = vertices[index];
+          if (position === 0) ctx.moveTo(point[0], point[1]); else ctx.lineTo(point[0], point[1]);
+        });
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = color("--foreground");
+        ctx.lineWidth = 1.5;
+        for (const [from, to] of edges) {
+          ctx.beginPath();
+          ctx.moveTo(vertices[from][0], vertices[from][1]);
+          ctx.lineTo(vertices[to][0], vertices[to][1]);
+          ctx.stroke();
+        }
+
+        const origin = transformed([0, 0, 0]);
+        const axes = [
+          { vector: [1.45, 0, 0], label: "X", color: "--series-1" },
+          { vector: [0, 1.45, 0], label: "Y", color: "--series-2" },
+          { vector: [0, 0, 1.45], label: "Z", color: "--series-3" }
+        ];
+        ctx.font = "500 13px ui-sans-serif, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        for (const axis of axes) {
+          const end = transformed(axis.vector);
+          ctx.strokeStyle = color(axis.color);
+          ctx.fillStyle = color(axis.color);
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(origin[0], origin[1]);
+          ctx.lineTo(end[0], end[1]);
+          ctx.stroke();
+          ctx.fillText(axis.label, end[0], end[1] - 6);
+        }
+
+        const front = transformed([0, 0, .8]);
+        ctx.fillStyle = color("--series-3");
+        ctx.beginPath();
+        ctx.arc(front[0], front[1], 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      function drawChartFrame(ctx, width, height, yTicks, yProject) {
+        const padding = { left: 46, right: 14, top: 12, bottom: 28 };
+        const plot = {
+          left: padding.left,
+          top: padding.top,
+          right: width - padding.right,
+          bottom: height - padding.bottom
+        };
+        ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (const tick of yTicks) {
+          const y = yProject(tick, plot);
+          ctx.strokeStyle = color("--grid");
+          ctx.lineWidth = tick === 0 ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.moveTo(plot.left, y);
+          ctx.lineTo(plot.right, y);
+          ctx.stroke();
+          ctx.fillStyle = color("--muted");
+          ctx.fillText(String(tick), plot.left - 7, y);
+        }
+        ctx.textBaseline = "top";
+        ctx.textAlign = "center";
+        ctx.fillStyle = color("--muted");
+        ctx.fillText("-30 s", plot.left, plot.bottom + 8);
+        ctx.fillText("-15 s", (plot.left + plot.right) / 2, plot.bottom + 8);
+        ctx.fillText("現在", plot.right, plot.bottom + 8);
+        return plot;
+      }
+
+      function drawAngles(now) {
+        const { context: ctx, width, height } = fitCanvas(elements.angles);
+        ctx.clearRect(0, 0, width, height);
+        const end = now / 1000;
+        const start = end - WINDOW_SECONDS;
+        const yProject = (value, plot) => plot.bottom - ((value + 180) / 360) * (plot.bottom - plot.top);
+        const plot = drawChartFrame(ctx, width, height, [-180, -90, 0, 90, 180], yProject);
+        const xProject = (value) => plot.left + ((value - start) / WINDOW_SECONDS) * (plot.right - plot.left);
+        const visible = state.points.filter((point) => point.t >= start);
+        const series = [
+          ["yaw", "--series-1"],
+          ["pitch", "--series-2"],
+          ["roll", "--series-3"]
+        ];
+
+        for (const [key, seriesColor] of series) {
+          ctx.strokeStyle = color(seriesColor);
+          ctx.lineWidth = 1.75;
+          ctx.beginPath();
+          let previous = null;
+          for (const point of visible) {
+            const x = xProject(point.t);
+            const y = yProject(point[key], plot);
+            const breaks = !previous
+              || point.reset
+              || point.t - previous.t > .5
+              || Math.abs(point[key] - previous[key]) > 180;
+            if (breaks) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            previous = point;
+          }
+          ctx.stroke();
+        }
+
+        for (const point of visible) {
+          if (!point.reset) continue;
+          const x = xProject(point.t);
+          ctx.strokeStyle = color("--warning");
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(x, plot.top);
+          ctx.lineTo(x, plot.bottom);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        elements.angles.setAttribute(
+          "aria-label",
+          visible.length ? `直近30秒の姿勢角、${visible.length}サンプル` : "姿勢角の時系列データ待ち"
+        );
+      }
+
+      function drawGaps(now) {
+        const { context: ctx, width, height } = fitCanvas(elements.gaps);
+        ctx.clearRect(0, 0, width, height);
+        const end = now / 1000;
+        const start = end - WINDOW_SECONDS;
+        const yProject = (value, plot) => plot.bottom - (Math.min(GAP_CEILING_MS, value) / GAP_CEILING_MS) * (plot.bottom - plot.top);
+        const plot = drawChartFrame(ctx, width, height, [0, 125, 250], yProject);
+        const xProject = (value) => plot.left + ((value - start) / WINDOW_SECONDS) * (plot.right - plot.left);
+        const visible = state.points.filter((point) => point.t >= start && point.gap !== null);
+
+        ctx.strokeStyle = color("--series-1");
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        let previous = null;
+        for (const point of visible) {
+          const x = xProject(point.t);
+          const y = yProject(point.gap, plot);
+          if (!previous || point.t - previous.t > .5) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          previous = point;
+        }
+        ctx.stroke();
+
+        ctx.fillStyle = color("--danger");
+        for (const point of visible) {
+          if (point.gap <= GAP_CEILING_MS) continue;
+          const x = xProject(point.t);
+          ctx.beginPath();
+          ctx.moveTo(x, plot.top + 2);
+          ctx.lineTo(x - 4, plot.top + 9);
+          ctx.lineTo(x + 4, plot.top + 9);
+          ctx.closePath();
+          ctx.fill();
+        }
+        elements.gaps.setAttribute(
+          "aria-label",
+          visible.length ? `直近30秒の受信間隔、${visible.length}サンプル` : "受信間隔の時系列データ待ち"
+        );
+      }
+
+      function frame(now) {
+        if (now - state.lastUiUpdate >= 100) {
+          updateStatus(now);
+          state.lastUiUpdate = now;
+        }
+        if (!document.hidden) {
+          drawOrientation(now);
+          drawAngles(now);
+          drawGaps(now);
+        }
+        requestAnimationFrame(frame);
+      }
+
+      const events = new EventSource("/events");
+      events.onopen = () => {
+        state.transport = "open";
+        state.dirty = true;
+      };
+      events.onerror = () => {
+        state.transport = "error";
+        state.dirty = true;
+      };
+      events.addEventListener("status", (event) => {
+        try {
+          const value = JSON.parse(event.data);
+          if (value && typeof value.state === "string") {
+            if (state.serverState === "live" && value.state === "searching") {
+              clearPoseReference(true);
+            }
+            state.serverState = value.state;
+          }
+          state.serverMessage = value && typeof value.message === "string" ? value.message : "";
+          if (state.serverMessage) {
+            elements.statusMessage.textContent = state.serverMessage;
+            elements.liveDescription.textContent = state.serverMessage;
+          }
+        } catch (_error) {
+          state.serverState = "invalid";
+        }
+      });
+      events.addEventListener("sample", handleSample);
+      elements.setPoseReference.addEventListener("click", setCurrentPoseAsReference);
+
+      const resizeObserver = new ResizeObserver(() => { state.dirty = true; });
+      resizeObserver.observe(elements.orientation);
+      resizeObserver.observe(elements.angles);
+      resizeObserver.observe(elements.gaps);
+      window.addEventListener("beforeunload", () => events.close(), { once: true });
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
