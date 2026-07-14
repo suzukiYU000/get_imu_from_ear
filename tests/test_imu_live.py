@@ -7,6 +7,7 @@ from imu_live import (
     _capture_envelope,
     _idle_timed_out,
     _parser,
+    _reconnect_delay,
     _validate_args,
     csv_row_to_telemetry,
 )
@@ -76,6 +77,12 @@ class ArgumentTests(unittest.TestCase):
     def test_idle_timeout_can_be_disabled(self) -> None:
         self.assertTrue(_idle_timed_out(10.0, 13.0, 3.0))
         self.assertFalse(_idle_timed_out(10.0, 99.0, 0.0))
+
+    def test_reconnect_delay_is_exponential_bounded_and_never_hot(self) -> None:
+        self.assertEqual(_reconnect_delay(1.0, 15.0, 1), 1.0)
+        self.assertEqual(_reconnect_delay(1.0, 15.0, 4), 8.0)
+        self.assertEqual(_reconnect_delay(1.0, 15.0, 9), 15.0)
+        self.assertEqual(_reconnect_delay(0.0, 15.0, 1), 0.1)
 
     def test_rejects_duplicate_or_unknown_inverted_axes(self) -> None:
         for value in ("XX", "Q"):

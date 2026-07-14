@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import socket
 import sys
 import time
@@ -190,10 +191,26 @@ def _quaternion_distance(first: Any, current: Any) -> float | None:
 
 
 class Recorder:
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, *, fsync_interval: float = 1.0) -> None:
+        if fsync_interval < 0:
+            raise ValueError("fsync_interval cannot be negative")
         self.path = path
+        self.fsync_interval = fsync_interval
         self.stream: TextIO | None = None
         self.csv_writer: csv.DictWriter[str] | None = None
+        self.records_written = 0
+        self._last_fsync = 0.0
+
+    def _flush(self, *, force_fsync: bool = False) -> None:
+        if self.stream is None:
+            return
+        self.stream.flush()
+        now = time.monotonic()
+        if force_fsync or not self.fsync_interval or (
+            now - self._last_fsync >= self.fsync_interval
+        ):
+            os.fsync(self.stream.fileno())
+            self._last_fsync = now
 
     def __enter__(self) -> "Recorder":
         if self.path is None:
@@ -204,7 +221,7 @@ class Recorder:
         if self.path.suffix.lower() == ".csv":
             self.csv_writer = csv.DictWriter(self.stream, fieldnames=CSV_FIELDS)
             self.csv_writer.writeheader()
-            self.stream.flush()
+            self._flush(force_fsync=True)
         return self
 
     def write(
@@ -229,11 +246,15 @@ class Recorder:
                 "telemetry": sample,
             }
             self.stream.write(json.dumps(envelope, ensure_ascii=False) + "\n")
-        self.stream.flush()
+        self.records_written += 1
+        self._flush()
 
     def __exit__(self, *_: object) -> None:
         if self.stream is not None:
-            self.stream.close()
+            try:
+                self._flush(force_fsync=True)
+            finally:
+                self.stream.close()
 
 
 def _parser() -> argparse.ArgumentParser:

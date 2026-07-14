@@ -1,0 +1,7 @@
+# Sony WF-1000XM6 Android Head Tracker HID collection.
+# logind grants the active local user access; no world-writable MODE is used.
+#
+# The ATTRS form covers transports exposing USB-style attributes. BlueZ UHID
+# devices instead have a parent kernel name such as 0005:054C:0F86.0050.
+ACTION!="remove", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0f86", TAG+="uaccess"
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0F86.*", TAG+="uaccess"

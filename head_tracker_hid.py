@@ -849,6 +849,20 @@ class _OrientationPipeline:
         self._smoothing = smoothing
         self._filtered: tuple[float, float, float, float] | None = None
         self._center: tuple[float, float, float, float] | None = None
+        self._output: tuple[float, float, float, float] | None = None
+        self._resume_orientation: tuple[float, float, float, float] | None = None
+
+    def reset(self) -> None:
+        self._filtered = None
+        self._center = None
+        self._output = None
+        self._resume_orientation = None
+
+    def resume_after_discontinuity(self) -> None:
+        """Keep the displayed pose while adopting a restarted device frame."""
+        self._resume_orientation = self._output
+        self._filtered = None
+        self._center = None
 
     def remap(self, vector: Sequence[float]) -> tuple[float, float, float]:
         return tuple(
@@ -864,13 +878,21 @@ class _OrientationPipeline:
         tuple[float, float, float],
     ]:
         raw = _rotation_vector_to_quaternion(self.remap(rotation))
-        if self._filtered is None:
+        if self._resume_orientation is not None:
+            self._filtered = raw
+            # center^-1 * raw = previous output
+            self._center = _multiply(
+                raw, _conjugate(self._resume_orientation)
+            )
+            self._resume_orientation = None
+        elif self._filtered is None:
             self._filtered = raw
             self._center = raw
         else:
             self._filtered = _slerp(self._filtered, raw, self._smoothing)
         assert self._center is not None
         orientation = _multiply(_conjugate(self._center), self._filtered)
+        self._output = orientation
         return (
             _quaternion_to_rotation_vector(orientation),
             orientation,
@@ -916,9 +938,11 @@ class HidHeadTracker:
         self._descriptor: HidReportDescriptor | None = None
         self._metadata: dict[str, Any] | None = None
         self._original_feature_reports: dict[int, bytes] = {}
+        self._active_feature_reports: dict[int, bytes] = {}
         self._pipeline = _OrientationPipeline(
             self.axis_map, self.invert, self.smoothing
         )
+        self._last_reset_counter: int | None = None
         self._sample_times: deque[float] = deque()
 
     def list_candidates(self) -> list[dict[str, Any]]:
@@ -986,8 +1010,20 @@ class HidHeadTracker:
                 configured = configure_android_feature_reports(
                     descriptor, existing
                 )
-                for report in configured.values():
-                    transport.send_feature_report(report)
+                write_failures: list[str] = []
+                for report_id, report in configured.items():
+                    # Avoid a redundant SET_REPORT.  Apart from being cheaper,
+                    # this matters for some Bluetooth HIDP implementations that
+                    # apply a Feature Report but never acknowledge the request.
+                    if existing.get(report_id) == report:
+                        continue
+                    try:
+                        transport.send_feature_report(report)
+                    except HidTransportError as exc:
+                        # BlueZ 5.64's userspace HID path can return EIO after
+                        # the headset has already accepted the report.  The
+                        # authoritative result is the read-back below.
+                        write_failures.append(str(exc))
                 readback = {
                     report_id: transport.get_feature_report(
                         report_id, maximum_feature
@@ -997,7 +1033,14 @@ class HidHeadTracker:
                 if not _feature_configuration_matches(
                     descriptor, readback, configured
                 ):
-                    raise HidTransportError("feature report readback did not match")
+                    detail = (
+                        f" ({'; '.join(write_failures)})"
+                        if write_failures
+                        else ""
+                    )
+                    raise HidTransportError(
+                        "feature report readback did not match" + detail
+                    )
 
                 metadata = dict(candidate)
                 metadata.update(
@@ -1017,15 +1060,15 @@ class HidHeadTracker:
                             raw_descriptor
                         ).hexdigest(),
                         "input_report_bytes": descriptor.max_report_length("input"),
+                        "feature_write_acknowledged": not write_failures,
                     }
                 )
                 self._transport = transport
                 self._descriptor = descriptor
                 self._metadata = metadata
                 self._original_feature_reports = original_reports
-                self._pipeline = _OrientationPipeline(
-                    self.axis_map, self.invert, self.smoothing
-                )
+                self._active_feature_reports = dict(configured)
+                self._pipeline.resume_after_discontinuity()
                 self._sample_times.clear()
                 return dict(metadata)
             except Exception as exc:
@@ -1081,6 +1124,12 @@ class HidHeadTracker:
                 )
             reset_values = decoded.get((SENSOR_PAGE, RESET_COUNTER), [0.0])
             reset_counter = int(round(reset_values[0])) & 0xFF
+            if (
+                self._last_reset_counter is not None
+                and reset_counter != self._last_reset_counter
+            ):
+                self._pipeline.reset()
+            self._last_reset_counter = reset_counter
             relative_vector, quaternion, ypr = self._pipeline.process(rotation)
 
             now = time.monotonic()
@@ -1125,7 +1174,9 @@ class HidHeadTracker:
             # Restore exactly the feature bytes observed before this process
             # enabled streaming. This is narrower and safer than guessing a
             # device-specific No Events / Power Off state.
-            for original in self._original_feature_reports.values():
+            for report_id, original in self._original_feature_reports.items():
+                if self._active_feature_reports.get(report_id) == original:
+                    continue
                 try:
                     transport.send_feature_report(original)
                 except Exception:
@@ -1136,6 +1187,7 @@ class HidHeadTracker:
         self._descriptor = None
         self._metadata = None
         self._original_feature_reports = {}
+        self._active_feature_reports = {}
         self._sample_times.clear()
 
     def __enter__(self) -> "HidHeadTracker":

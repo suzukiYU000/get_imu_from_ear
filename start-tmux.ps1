@@ -13,5 +13,5 @@ if ($LASTEXITCODE -ne 0 -or -not $translatedRoot) {
 }
 $wslRoot = ([string]$translatedRoot).Trim()
 
-& wsl.exe @distributionArgs -- bash "$wslRoot/scripts/start_tmux.sh" $Session
+& wsl.exe @distributionArgs -- bash "$wslRoot/scripts/wsl/start-tmux.sh" $Session
 exit $LASTEXITCODE

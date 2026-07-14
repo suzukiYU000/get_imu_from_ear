@@ -110,10 +110,15 @@ class HttpTests(unittest.TestCase):
         self.server.stop()
 
     def request(
-        self, path: str, *, headers: dict[str, str] | None = None
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
     ) -> tuple[http.client.HTTPResponse, bytes]:
         connection = http.client.HTTPConnection(self.host, self.port, timeout=2)
-        connection.request("GET", path, headers=headers or {})
+        connection.request(method, path, body=body, headers=headers or {})
         response = connection.getresponse()
         body = response.read()
         connection.close()
@@ -133,6 +138,18 @@ class HttpTests(unittest.TestCase):
         self.assertIn("orientation-canvas", body.decode("utf-8"))
         self.assertIn('id="set-pose-reference"', body.decode("utf-8"))
         self.assertIn("現在の姿勢を初期姿勢に設定", body.decode("utf-8"))
+        self.assertIn('id="stop-process"', body.decode("utf-8"))
+        self.assertIn("初期軸 右:X / 上:Z / 奥:Y", body.decode("utf-8"))
+        self.assertIn("return [vector[0], vector[2], vector[1]]", body.decode("utf-8"))
+        for face_color in (
+            "--face-x-near",
+            "--face-x-far",
+            "--face-y-negative",
+            "--face-y-positive",
+            "--face-z-negative",
+            "--face-z-positive",
+        ):
+            self.assertIn(face_color, body.decode("utf-8"))
         self.assert_security_headers(response)
 
         response, body = self.request("/health")
@@ -154,6 +171,62 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(response.status, 421)
         self.assertEqual(json.loads(body), {"error": "loopback only"})
         self.assert_security_headers(response)
+
+    def test_shutdown_requires_same_origin_confirmation_and_sets_event(self) -> None:
+        response, body = self.request("/shutdown", method="POST")
+        self.assertEqual(response.status, 403)
+        self.assertEqual(json.loads(body), {"error": "confirmation required"})
+        self.assertFalse(self.server.shutdown_requested())
+        self.assert_security_headers(response)
+
+        response, body = self.request(
+            "/shutdown",
+            method="POST",
+            headers={
+                "X-IMU-Shutdown": "confirm",
+                "Origin": "https://example.invalid",
+            },
+        )
+        self.assertEqual(response.status, 403)
+        self.assertEqual(json.loads(body), {"error": "same origin required"})
+        self.assertFalse(self.server.shutdown_requested())
+
+        valid_headers = {
+            "X-IMU-Shutdown": "confirm",
+            "Origin": self.url.rstrip("/"),
+            "Sec-Fetch-Site": "same-origin",
+        }
+        response, body = self.request(
+            "/shutdown",
+            method="POST",
+            headers=valid_headers,
+            body=b"{}",
+        )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(json.loads(body), {"error": "request body not allowed"})
+        self.assertFalse(self.server.shutdown_requested())
+
+        published_before = self.hub.snapshot()["publishedEvents"]
+        response, body = self.request(
+            "/shutdown",
+            method="POST",
+            headers=valid_headers,
+        )
+        self.assertEqual(response.status, 202)
+        self.assertEqual(json.loads(body), {"status": "stopping"})
+        self.assertTrue(self.server.shutdown_requested())
+        self.assertEqual(response.getheader("Connection"), "close")
+        self.assertEqual(self.hub.snapshot()["publishedEvents"], published_before + 1)
+        self.assert_security_headers(response)
+
+        response, body = self.request(
+            "/shutdown",
+            method="POST",
+            headers=valid_headers,
+        )
+        self.assertEqual(response.status, 202)
+        self.assertEqual(json.loads(body), {"status": "stopping"})
+        self.assertEqual(self.hub.snapshot()["publishedEvents"], published_before + 1)
 
     def test_sse_initial_status_sample_and_heartbeat(self) -> None:
         connection = http.client.HTTPConnection(self.host, self.port, timeout=2)

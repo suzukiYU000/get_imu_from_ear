@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from capture_imu import CaptureInfo, decode_datagram, flatten_sample  # noqa: E402
+from capture_imu import CaptureInfo, Recorder, decode_datagram, flatten_sample  # noqa: E402
 
 
 SAMPLE = {
@@ -75,6 +76,20 @@ class CsvTests(unittest.TestCase):
             [row["accel_x_m_s2"], row["accel_y_m_s2"], row["accel_z_m_s2"]],
             [1.0, 2.0, 3.0],
         )
+
+    def test_recorder_counts_flushes_and_never_overwrites(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.csv"
+            with Recorder(path, fsync_interval=0) as recorder:
+                recorder.write(SAMPLE, CAPTURE)
+                self.assertEqual(recorder.records_written, 1)
+
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("received_at", text)
+            self.assertIn("WF-1000XM6", text)
+            with self.assertRaises(FileExistsError):
+                with Recorder(path):
+                    pass
 
 
 if __name__ == "__main__":

@@ -14,22 +14,27 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import signal
 import sys
+import threading
 import time
 import webbrowser
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from capture_imu import CaptureInfo, Recorder
 from live_web import LiveWebServer, TelemetryHub
 
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 SOURCE_VERSION = f"python-hidapi/{APP_VERSION}"
+
+
+class HidStreamStalledError(RuntimeError):
+    """No input reports arrived before the configured health deadline."""
 
 
 def _integer(value: str) -> int:
@@ -157,7 +162,9 @@ def _capture_envelope(sample: dict[str, Any], capture: CaptureInfo) -> dict[str,
 def _default_output() -> Path:
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%S_") + f"{now.microsecond // 1000:03d}Z"
-    return ROOT / f"imu_samples_{stamp}.csv"
+    output_dir = ROOT / "data" / "captures"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir / f"imu_samples_{stamp}.csv"
 
 
 def _deadline_reached(started: float, seconds: float) -> bool:
@@ -168,13 +175,28 @@ def _idle_timed_out(last_sample: float, now: float, threshold: float) -> bool:
     return bool(threshold and now - last_sample >= threshold)
 
 
+def _reconnect_delay(base: float, maximum: float, failures: int) -> float:
+    """Return a bounded exponential retry delay without allowing a hot loop."""
+    minimum = max(0.1, base)
+    exponent = max(0, failures - 1)
+    return min(maximum, minimum * (2**min(exponent, 20)))
+
+
 def _sleep_until_next(
-    milliseconds: float | None, speed: float, started: float, seconds: float
+    milliseconds: float | None,
+    speed: float,
+    started: float,
+    seconds: float,
+    stop_requested: Callable[[], bool],
 ) -> None:
     if milliseconds is None or milliseconds <= 0:
         return
     remaining = milliseconds / 1000.0 / speed
-    while remaining > 0 and not _deadline_reached(started, seconds):
+    while (
+        remaining > 0
+        and not _deadline_reached(started, seconds)
+        and not stop_requested()
+    ):
         step = min(remaining, 0.1)
         time.sleep(step)
         remaining -= step
@@ -217,6 +239,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--reconnect-seconds", type=float, default=1.0)
     parser.add_argument(
+        "--reconnect-max-seconds",
+        type=float,
+        default=15.0,
+        help="maximum exponential HID reconnect delay (default: 15)",
+    )
+    parser.add_argument(
         "--idle-reconnect-seconds",
         type=float,
         default=3.0,
@@ -238,11 +266,16 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--replay-speed must be greater than zero")
     if (
         args.reconnect_seconds < 0
+        or args.reconnect_max_seconds <= 0
         or args.idle_reconnect_seconds < 0
         or args.seconds < 0
         or args.count < 0
     ):
         raise ValueError("time and count values cannot be negative")
+    if args.reconnect_max_seconds < max(0.1, args.reconnect_seconds):
+        raise ValueError(
+            "--reconnect-max-seconds must be at least --reconnect-seconds"
+        )
     if not 0.01 <= args.smoothing <= 1.0:
         raise ValueError("--smoothing must be between 0.01 and 1.0")
     invert = args.invert.upper()
@@ -272,17 +305,26 @@ def _run_replay(
     hub: TelemetryHub,
     recorder: Recorder,
     started: float,
+    stop_requested: Callable[[], bool],
 ) -> tuple[int, int | None]:
     sequence = 0
     previous_ns: int | None = None
     _publish_status(hub, "replay", f"リプレイ中: {args.replay.name}")
-    while True:
+    while not stop_requested():
         for sample, recorded_gap_ms in replay_rows(args.replay):
-            if _deadline_reached(started, args.seconds) or (
+            if stop_requested() or _deadline_reached(started, args.seconds) or (
                 args.count and sequence >= args.count
             ):
                 return sequence, previous_ns
-            _sleep_until_next(recorded_gap_ms, args.replay_speed, started, args.seconds)
+            _sleep_until_next(
+                recorded_gap_ms,
+                args.replay_speed,
+                started,
+                args.seconds,
+                stop_requested,
+            )
+            if stop_requested():
+                return sequence, previous_ns
             received_ns = time.monotonic_ns()
             sequence += 1
             capture = _capture_info(
@@ -301,6 +343,7 @@ def _run_replay(
             hub.publish("sample", _capture_envelope(sample, capture))
         if not args.replay_loop:
             return sequence, previous_ns
+    return sequence, previous_ns
 
 
 def _run_hid(
@@ -308,36 +351,48 @@ def _run_hid(
     hub: TelemetryHub,
     recorder: Recorder,
     started: float,
+    stop_requested: Callable[[], bool],
 ) -> tuple[int, int | None]:
     try:
-        from head_tracker_hid import HidDependencyError, HidHeadTracker
+        from head_tracker_hid import (
+            HeadTrackerError,
+            HidDependencyError,
+            HidHeadTracker,
+            HidReportError,
+        )
     except ModuleNotFoundError as exc:
         if exc.name == "hid":
             raise RuntimeError(
-                "hidapi is not installed; run setup.ps1 or scripts/setup.sh"
+                "hidapi is not installed; run setup.ps1 or scripts/linux/setup.sh"
             ) from exc
         raise
 
     sequence = 0
     previous_ns: int | None = None
     last_error = ""
-    while not _deadline_reached(started, args.seconds) and not (
+    consecutive_failures = 0
+    tracker = HidHeadTracker(
+        vendor_id=args.vendor_id,
+        product_id=args.product_id,
+        axis_map=args.axis_map,
+        invert=args.invert,
+        smoothing=args.smoothing,
+    )
+    while not stop_requested() and not _deadline_reached(started, args.seconds) and not (
         args.count and sequence >= args.count
     ):
-        tracker = HidHeadTracker(
-            vendor_id=args.vendor_id,
-            product_id=args.product_id,
-            axis_map=args.axis_map,
-            invert=args.invert,
-            smoothing=args.smoothing,
-        )
+        retry_needed = False
         try:
+            if stop_requested():
+                break
             _publish_status(
                 hub,
                 "searching",
                 "Android Head Tracker HIDを検索しています",
             )
             metadata = tracker.open()
+            if stop_requested():
+                break
             name = (
                 metadata.get("device")
                 or metadata.get("product_string")
@@ -347,17 +402,19 @@ def _run_hid(
             _publish_status(hub, "connected", f"接続済み: {name}", device=name)
             last_error = ""
             last_sample = time.monotonic()
-            while not _deadline_reached(started, args.seconds) and not (
+            while not stop_requested() and not _deadline_reached(started, args.seconds) and not (
                 args.count and sequence >= args.count
             ):
                 sample = tracker.read(timeout_ms=500)
+                if stop_requested():
+                    break
                 if sample is None:
                     if _idle_timed_out(
                         last_sample,
                         time.monotonic(),
                         args.idle_reconnect_seconds,
                     ):
-                        raise RuntimeError(
+                        raise HidStreamStalledError(
                             "HID input reports stopped; reopening the device"
                         )
                     continue
@@ -376,6 +433,7 @@ def _run_hid(
                 previous_ns = received_ns
                 recorder.write(sample, capture)
                 hub.publish("sample", _capture_envelope(sample, capture))
+                consecutive_failures = 0
         except KeyboardInterrupt:
             raise
         except HidDependencyError as exc:
@@ -384,27 +442,46 @@ def _run_hid(
         except ModuleNotFoundError as exc:
             if exc.name == "hid":
                 raise RuntimeError(
-                    "hidapi is not installed; run setup.ps1 or scripts/setup.sh"
+                    "hidapi is not installed; run setup.ps1 or scripts/linux/setup.sh"
                 ) from exc
             raise
-        except (OSError, RuntimeError, ValueError) as exc:
-            message = str(exc) or type(exc).__name__
-            _publish_status(hub, "searching", f"HIDを利用できません: {message}")
-            if message != last_error:
-                print(f"HID unavailable: {message}", file=sys.stderr)
-                last_error = message
+        except (HeadTrackerError, HidReportError, HidStreamStalledError) as exc:
+            if not stop_requested():
+                retry_needed = True
+                consecutive_failures += 1
+                message = str(exc) or type(exc).__name__
+                _publish_status(hub, "searching", f"HIDを利用できません: {message}")
+                if message != last_error:
+                    print(f"HID unavailable: {message}", file=sys.stderr)
+                    last_error = message
         finally:
             tracker.close()
-        if args.reconnect_seconds:
-            end = time.monotonic() + args.reconnect_seconds
-            while time.monotonic() < end and not _deadline_reached(
-                started, args.seconds
+        if retry_needed and not stop_requested():
+            delay = _reconnect_delay(
+                args.reconnect_seconds,
+                args.reconnect_max_seconds,
+                consecutive_failures,
+            )
+            _publish_status(
+                hub,
+                "searching",
+                f"{delay:g}秒後にHIDへ再接続します",
+                retrySeconds=delay,
+            )
+            end = time.monotonic() + delay
+            while (
+                time.monotonic() < end
+                and not stop_requested()
+                and not _deadline_reached(started, args.seconds)
             ):
                 time.sleep(min(0.1, end - time.monotonic()))
     return sequence, previous_ns
 
 
-def run(args: argparse.Namespace) -> int:
+def run(
+    args: argparse.Namespace,
+    external_stop: threading.Event | None = None,
+) -> int:
     _validate_args(args)
     output = None
     if not args.no_record:
@@ -430,23 +507,44 @@ def run(args: argparse.Namespace) -> int:
         except webbrowser.Error:
             pass
 
+    def stop_requested() -> bool:
+        return server.shutdown_requested() or bool(
+            external_stop is not None and external_stop.is_set()
+        )
+
     started = time.monotonic()
     sequence = 0
-    recorder_context: Any = Recorder(output) if output else nullcontext(Recorder(None))
+    recorder = Recorder(output)
     try:
-        with recorder_context as recorder:
+        with recorder:
             if args.replay:
-                sequence, _ = _run_replay(args, hub, recorder, started)
-                _publish_status(hub, "complete", "リプレイが完了しました")
-                if not args.exit_after_replay:
+                sequence, _ = _run_replay(
+                    args, hub, recorder, started, stop_requested
+                )
+                if not stop_requested():
+                    _publish_status(hub, "complete", "リプレイが完了しました")
+                if not args.exit_after_replay and not stop_requested():
                     print(
                         "Replay complete; the dashboard remains open. Ctrl-C to stop.",
                         file=sys.stderr,
                     )
-                    while not _deadline_reached(started, args.seconds):
+                    while (
+                        not stop_requested()
+                        and not _deadline_reached(started, args.seconds)
+                    ):
                         time.sleep(0.2)
             else:
-                sequence, _ = _run_hid(args, hub, recorder, started)
+                sequence, _ = _run_hid(
+                    args, hub, recorder, started, stop_requested
+                )
+        # HID has been released and Recorder.__exit__ has completed its final
+        # fsync before a browser is told that shutdown is complete.
+        if server.shutdown_requested():
+            _publish_status(hub, "stopped", "画面の操作で正常終了しました")
+            print("Stopped from dashboard.", file=sys.stderr)
+        elif external_stop is not None and external_stop.is_set():
+            _publish_status(hub, "stopped", "終了シグナルで正常終了しました")
+            print("Stopped by termination signal.", file=sys.stderr)
     except KeyboardInterrupt:
         _publish_status(hub, "stopped", "ユーザー操作で停止しました")
         print("\nStopped by user.", file=sys.stderr)
@@ -455,6 +553,7 @@ def run(args: argparse.Namespace) -> int:
         time.sleep(0.05)
         hub.close()
         server.stop()
+    sequence = max(sequence, recorder.records_written)
     print(f"Processed {sequence} sample(s).", file=sys.stderr)
     return 0
 
@@ -462,10 +561,28 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: Iterable[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    stop_event = threading.Event()
+    previous_sigterm: Any = None
+    signal_installed = False
     try:
-        return run(args)
-    except (OSError, RuntimeError, ValueError) as exc:
-        parser.error(str(exc))
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def stop_on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, stop_on_sigterm)
+        signal_installed = True
+    except (AttributeError, ValueError):
+        # Signal handlers can only be installed by the main thread.
+        pass
+    try:
+        try:
+            return run(args, stop_event)
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+    finally:
+        if signal_installed:
+            signal.signal(signal.SIGTERM, previous_sigterm)
     return 2
 
 

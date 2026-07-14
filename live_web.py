@@ -275,6 +275,8 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
         self.hub = hub
         self.index_html = index_html
         self.ready = threading.Event()
+        self.shutdown_requested = threading.Event()
+        self.shutdown_lock = threading.Lock()
         super().__init__(server_address, handler)
 
     def service_actions(self) -> None:
@@ -344,6 +346,8 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
         self._security_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for name, value in extra_headers:
             self.send_header(name, value)
         self.end_headers()
@@ -383,6 +387,53 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
             self._serve_events()
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self.close_connection = True
+        if self.client_address[0] != DEFAULT_HOST or not self._host_is_loopback():
+            self._send_json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "loopback only"})
+            return
+
+        path = urlsplit(self.path).path
+        if path != "/shutdown":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+
+        # A custom confirmation header prevents an unrelated web page from
+        # stopping this loopback service with a plain HTML form. Browsers also
+        # withhold this header cross-origin unless a CORS preflight succeeds;
+        # this server deliberately implements no CORS preflight.
+        if self.headers.get("X-IMU-Shutdown") != "confirm":
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "confirmation required"})
+            return
+        request_origin = self.headers.get("Origin")
+        expected_origin = f"http://{self.headers.get('Host', DEFAULT_HOST)}"
+        if request_origin is not None and request_origin.rstrip("/") != expected_origin:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "same origin required"})
+            return
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site not in (None, "none", "same-origin"):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "same origin required"})
+            return
+
+        if self.headers.get("Transfer-Encoding") is not None or self.headers.get(
+            "Content-Length", "0"
+        ) != "0":
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "request body not allowed"})
+            return
+
+        with self.live_server.shutdown_lock:
+            first_request = not self.live_server.shutdown_requested.is_set()
+            if first_request:
+                try:
+                    self.live_server.hub.publish(
+                        "status",
+                        {"state": "stopping", "message": "終了処理を開始しました"},
+                    )
+                except RuntimeError:
+                    pass
+            self.live_server.shutdown_requested.set()
+        self._send_json(HTTPStatus.ACCEPTED, {"status": "stopping"})
 
     def _serve_events(self) -> None:
         try:
@@ -467,6 +518,7 @@ class LiveWebServer:
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.Lock()
         self._stopped = False
+        self._stop_complete = threading.Event()
 
     def start(self) -> str:
         with self._lifecycle_lock:
@@ -487,17 +539,29 @@ class LiveWebServer:
         return self.url
 
     def stop(self) -> None:
+        stop_owner = False
         with self._lifecycle_lock:
-            if self._stopped:
-                return
-            self._stopped = True
+            if not self._stopped:
+                self._stopped = True
+                stop_owner = True
             thread = self._thread
-        self.hub.close()
-        if thread is not None:
-            self._httpd.shutdown()
-        self._httpd.server_close()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+        if not stop_owner:
+            self._stop_complete.wait(timeout=3.0)
+            return
+        self._httpd.shutdown_requested.set()
+        try:
+            self.hub.close()
+            if thread is not None:
+                self._httpd.shutdown()
+            self._httpd.server_close()
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+        finally:
+            self._stop_complete.set()
+
+    def shutdown_requested(self) -> bool:
+        """Return whether the dashboard requested a graceful process stop."""
+        return self._httpd.shutdown_requested.is_set()
 
     def __enter__(self) -> "LiveWebServer":
         self.start()
@@ -523,8 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     hub.publish("status", {"state": "waiting", "message": "telemetry not connected"})
     print(f"Live dashboard: {url}", flush=True)
     try:
-        while True:
-            time.sleep(1.0)
+        while not server.shutdown_requested():
+            time.sleep(0.1)
     except KeyboardInterrupt:
         pass
     finally:

@@ -4,3 +4,6 @@ __pycache__/
 .venv-posix/
 imu_samples_*.csv
 imu_samples_*.jsonl
+.imu-live.lock
+data/captures/*.csv
+data/captures/*.jsonl

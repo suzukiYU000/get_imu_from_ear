@@ -159,7 +159,7 @@ class FeatureReportTests(unittest.TestCase):
 
 
 class FakeTransport:
-    def __init__(self) -> None:
+    def __init__(self, *, fail_after_feature_write: bool = False) -> None:
         self.closed = False
         self.opened_path: bytes | str | None = None
         self.features = {
@@ -168,6 +168,7 @@ class FakeTransport:
         }
         self.packets = [MOTION_PACKET]
         self.sent_features = []
+        self.fail_after_feature_write = fail_after_feature_write
 
     def list_candidates(self, vendor_id=None, product_id=None):
         candidate = {
@@ -198,6 +199,8 @@ class FakeTransport:
     def send_feature_report(self, report):
         self.sent_features.append(bytes(report))
         self.features[report[0]] = bytes(report)
+        if self.fail_after_feature_write:
+            raise tracker.HidTransportError("simulated missing HIDP acknowledgement")
 
     def read(self, length, timeout_ms):
         return self.packets.pop(0) if self.packets else b""
@@ -258,6 +261,51 @@ class HighLevelTests(unittest.TestCase):
         transport = tracker.HidApiTransport(FakeHid())
         candidates = transport.list_candidates()
         self.assertEqual([item["path"] for item in candidates], [b"tracker"])
+
+    def test_accepts_unacknowledged_feature_write_when_readback_matches(self) -> None:
+        fake = FakeTransport(fail_after_feature_write=True)
+        with mock.patch.object(tracker, "HidApiTransport", return_value=fake):
+            instance = tracker.HidHeadTracker()
+            metadata = instance.open()
+            sample = instance.read(timeout_ms=1)
+            instance.close()
+
+        self.assertFalse(metadata["feature_write_acknowledged"])
+        self.assertIsNotNone(sample)
+        self.assertEqual(fake.sent_features[0][:2], b"\x01\x03")
+
+    def test_skips_feature_write_when_device_is_already_configured(self) -> None:
+        fake = FakeTransport()
+        fake.features[1] = bytes([1, 3]) + bytes(38)
+        with mock.patch.object(tracker, "HidApiTransport", return_value=fake):
+            instance = tracker.HidHeadTracker()
+            metadata = instance.open()
+            instance.close()
+
+        self.assertTrue(metadata["feature_write_acknowledged"])
+        self.assertEqual(fake.sent_features, [])
+
+    def test_orientation_pipeline_survives_transport_reopen(self) -> None:
+        fake = FakeTransport()
+        with mock.patch.object(tracker, "HidApiTransport", return_value=fake):
+            instance = tracker.HidHeadTracker()
+            pipeline = instance._pipeline
+            instance.open()
+            instance.close()
+            instance.open()
+
+        self.assertIs(instance._pipeline, pipeline)
+
+    def test_orientation_is_continuous_across_device_frame_restart(self) -> None:
+        pipeline = tracker._OrientationPipeline("XYZ", "none", 1.0)
+        pipeline.process([0.0, 0.0, 0.0])
+        _, before, _ = pipeline.process([0.0, 0.0, 1.0])
+
+        pipeline.resume_after_discontinuity()
+        _, after, _ = pipeline.process([0.0, 0.0, 0.0])
+
+        for actual, expected in zip(after, before, strict=True):
+            self.assertAlmostEqual(actual, expected, places=12)
 
     def test_configuration_validation(self) -> None:
         with self.assertRaises(ValueError):
